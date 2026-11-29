@@ -253,16 +253,24 @@ func TestTypedEndpoints(t *testing.T) {
 	ctx := context.Background()
 	opts := alipay.CallOptions{AppAuthToken: "authorized"}
 	cases := []endpoint{
-		{"POST", "/v3/alipay/system/oauth/token", `"grant_type":"authorization_code"`, `{"access_token":"T","open_id":"O","expires_in":"3600"}`, func(c *alipay.Client) error {
+		{"POST", "/v3/alipay/system/oauth/token", `"grant_type":"authorization_code"`, `{"access_token":"T","open_id":"O","expires_in":"3600","re_expires_in":2592000}`, func(c *alipay.Client) error {
 			token, err := c.OAuthToken(ctx, alipay.OAuthTokenRequest{GrantType: "authorization_code", Code: "C", Options: opts})
-			if err == nil && (token.AccessToken != "T" || token.OpenID != "O" || token.ExpiresIn != "3600") {
+			if err == nil && (token.AccessToken != "T" || token.OpenID != "O" || token.ExpiresIn != "3600" || token.ReExpiresIn != "2592000") {
 				t.Errorf("unexpected token %+v", token)
 			}
 			return err
 		}},
-		{"POST", "/v3/alipay/open/auth/token/app", `"code":"C"`, `{"app_auth_token":"A"}`, func(c *alipay.Client) error {
-			_, err := c.AppAuthToken(ctx, alipay.AppAuthTokenRequest{GrantType: "authorization_code", Code: "C", Options: opts})
-			return err
+		{"POST", "/v3/alipay/open/auth/token/app", `"grant_type":"refresh_token"`, `{"app_auth_token":"A","app_refresh_token":"R","auth_app_id":"1001","expires_in":0,"re_expires_in":31536000,"tokens":[{"auth_app_id":"1002","expires_in":"3600","re_expires_in":9007199254740993}]}`, func(c *alipay.Client) error {
+			token, err := c.AppAuthToken(ctx, alipay.AppAuthTokenRequest{GrantType: "refresh_token", RefreshToken: "previous", Options: opts})
+			if err != nil {
+				return err
+			}
+			if token.AppAuthToken != "A" || token.AppRefreshToken != "R" || token.AuthAppID != "1001" ||
+				token.ExpiresIn != "0" || token.ReExpiresIn != "31536000" || len(token.Tokens) != 1 ||
+				token.Tokens[0].AuthAppID != "1002" || token.Tokens[0].ExpiresIn != "3600" || token.Tokens[0].ReExpiresIn != "9007199254740993" {
+				t.Errorf("应用授权响应字段错误: %+v", token)
+			}
+			return nil
 		}},
 		{"POST", "/v3/alipay/trade/create", `"total_amount":"1.02"`, `{"trade_no":"T"}`, func(c *alipay.Client) error {
 			_, err := c.TradeCreate(ctx, alipay.TradeCreateRequest{OutTradeNo: "X", TotalAmount: "1.02", Subject: "订单", Options: opts})

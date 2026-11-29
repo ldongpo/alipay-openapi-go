@@ -2,6 +2,10 @@
 
 国内支付宝开放平台 OpenAPI V3 的非官方 Go SDK。模块为 `github.com/ldongpo/alipay-openapi-go`，包名为 `alipay`。最低 Go 版本为 1.22，依赖 Go 标准库。
 
+## v0.1.1
+
+用户授权和应用授权响应的 `expires_in`、`re_expires_in` 兼容 JSON 数字和字符串，包括应用授权的 `tokens` 批量明细。Go 字段仍为 `string`，单位为秒。应用授权接口同时支持首次换码和 `refresh_token` 刷新。
+
 ## v0.1.0
 
 以根包的 `alipay.NewClient` 创建客户端，各业务服务共享该客户端的应用配置和 HTTP 传输。
