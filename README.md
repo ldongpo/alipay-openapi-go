@@ -93,19 +93,31 @@ meta, err := client.Do(ctx, alipay.Request{
 if err != nil {
     var apiErr *alipay.APIError
     if errors.As(err, &apiErr) {
-        // 可通过 apiErr.StatusCode、Code、RequestID 和 TraceID 定位问题。
+        // 可通过 apiErr.Code、Message、SubMessage 和 TraceID 定位问题。
         // apiErr.Verified 表示远端错误字段已通过签名验证。
+    }
+    if meta != nil {
+        raw := meta.Body()
+        // raw 保留支付宝返回的原文，按需进行脱敏诊断。
+        _ = raw
     }
     return err
 }
-// meta 提供 HTTP 状态码、请求 ID 和验签结果。
+// meta.Body() 也可读取成功响应的原文。
 ```
 
 `Request.Query` 用于 URL 参数，`Request.Body` 接收可 JSON 编码的 Go 值，结果也可解码到 `*json.RawMessage`。HTTP 成功响应在解码前验签，HTTP 204 表示无业务响应内容。带签名的网关错误也会验签。签名错误可用 `errors.Is(err, alipay.ErrInvalidSignature)` 判断，网络错误保留原始错误链。
 
+### 原始响应正文
+
+- `meta.Body()` 返回本次响应正文的原始字符串，HTTP 错误、验签失败和类型化解码失败同样可读。查看 `meta.Verified` 判断验签结果。超限或读取中断时只保留已读取且不超过 `MaxResponseBytes` 的前缀，`meta.BodyComplete` 为 `false`。请求在收到 HTTP 响应前失败时，`meta` 为 `nil`。
+- 顺序调用时可用 `client.Body()` 获取最近完成的 HTTP 调用快照，业务封装方法也经过同一个客户端。最近一次进入 `Do` 的调用未收到响应时，快照为空。共享客户端并发请求时，用本次返回的 `meta.Body()`，避免读到另一笔请求。
+- 使用业务封装方法时，可通过 `errors.As(err, &bodyErr)` 取得带正文的错误，其中 `var bodyErr interface{ Body() string }`。这样可读取本次 API、验签、读取或解码错误对应的正文。正文可能含访问令牌或个人信息，使用前请脱敏。`Error()` 不拼接正文。
+
 ## 参考
 
 - V3 请求签名、响应验签和公钥证书规则。 [官方 Java SDK](https://github.com/alipay/alipay-sdk-java-all/tree/master/v3) · [官方 PHP SDK](https://github.com/alipay/alipay-sdk-php-all/tree/master/v3)
+- 原始报文随 API 异常一起保留的做法。 [官方 Java SDK 的 ApiException](https://github.com/alipay/alipay-sdk-java-all/blob/master/v3/src/main/java/com/alipay/v3/ApiException.java#L140-L147)
 - 方法、路径和请求响应字段。 [官方 V3 接口清单](https://github.com/alipay/alipay-sdk-java-all/blob/master/v3/README.md)
 - JSAPI 支付结果的表单参数及验签。 [支付宝异步通知说明](https://opendocs.alipay.com/mini/080p65)
 - 目录和业务分包参考。 [支付宝 Antom Go SDK](https://github.com/alipay/global-open-sdk-go/tree/master/com/alipay/api) · [Go 模块布局](https://go.dev/doc/modules/layout)

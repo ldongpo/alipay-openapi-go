@@ -24,6 +24,7 @@ type APIError struct {
 	RequestID  string
 	TraceID    string
 	Verified   bool
+	response   *Response
 }
 
 // Error 返回状态码和机器可读的错误码，详细消息可通过 Message 取得。
@@ -34,11 +35,32 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("alipay: HTTP %d (%q)", e.StatusCode, e.Code)
 }
 
+// Body 返回本次 API 错误对应的响应原文，验签状态见 Verified。
+func (e *APIError) Body() string {
+	return e.response.Body()
+}
+
+// responseError 为读响应、验签或解码错误保留同一次请求的响应，供类型化方法调用者诊断。
+type responseError struct {
+	error
+	response *Response
+}
+
+// Unwrap 保留原始错误链。
+func (e *responseError) Unwrap() error {
+	return e.error
+}
+
+// Body 返回该错误对应的响应正文。
+func (e *responseError) Body() string {
+	return e.response.Body()
+}
+
 // newAPIError 从 JSON 网关错误提取结构化字段，保留非 JSON 错误的 HTTP 信息。
 func newAPIError(response *Response, body []byte) *APIError {
 	result := &APIError{
 		StatusCode: response.StatusCode, RequestID: response.RequestID,
-		TraceID: response.TraceID, Verified: response.Verified,
+		TraceID: response.TraceID, Verified: response.Verified, response: response,
 	}
 	var payload struct {
 		Code       string `json:"code"`

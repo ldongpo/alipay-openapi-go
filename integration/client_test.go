@@ -194,6 +194,15 @@ func TestDoResponseErrors(t *testing.T) {
 			if meta == nil || meta.Verified != tc.verified {
 				t.Fatalf("incorrect verification state: %+v", meta)
 			}
+			if !meta.BodyComplete || meta.Body() != tc.body || client.Body() != tc.body {
+				t.Fatal("original response body was not retained")
+			}
+			if err != nil {
+				var bodyError interface{ Body() string }
+				if !errors.As(err, &bodyError) || bodyError.Body() != tc.body || strings.Contains(err.Error(), tc.body) {
+					t.Fatal("response body must be available explicitly without appearing in the error text")
+				}
+			}
 			if err != nil && out != nil {
 				t.Errorf("untrusted response reached target: %+v", out)
 			}
@@ -220,9 +229,12 @@ func TestDoLimitRedirectAndCredentials(t *testing.T) {
 		}
 	})}
 	client := requireClient(t, config)
-	_, err := client.Do(context.Background(), alipay.Request{Method: "GET", Path: "/v3/oversize"}, nil)
+	meta, err := client.Do(context.Background(), alipay.Request{Method: "GET", Path: "/v3/oversize"}, nil)
 	if !errors.Is(err, alipay.ErrBodyTooLarge) {
 		t.Fatalf("expected size error, got %v", err)
+	}
+	if meta.BodyComplete || meta.Body() != "0123456789" || client.Body() != meta.Body() {
+		t.Fatal("oversized response should preserve only the configured prefix")
 	}
 	_, err = client.Do(context.Background(), alipay.Request{Method: "GET", Path: "/v3/redirect"}, nil)
 	var api *alipay.APIError
@@ -240,6 +252,87 @@ func TestDoLimitRedirectAndCredentials(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Errorf("invalid targets reached transport: %d calls", calls)
+	}
+}
+
+// TestTypedDecodeResponseBody 保留字段类型变化时的原始响应，并在无响应的调用后清空客户端快照。
+func TestTypedDecodeResponseBody(t *testing.T) {
+	key := testKey(t)
+	const raw = "{ \"app_auth_token\": \"secret-fixture\", \"user_id\": [123], \"new_field\":true }\n"
+	transport := transportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/v3/no-response" {
+			return nil, context.DeadlineExceeded
+		}
+		return fakeResponse(http.StatusOK, signedHeaders(key, raw), raw), nil
+	})
+	client := requireClient(t, alipay.Config{AppID: "test", PrivateKey: key, AlipayPublicKey: &key.PublicKey,
+		HTTPClient: &http.Client{Transport: transport},
+	})
+	ctx := context.Background()
+	_, err := client.AppAuthToken(ctx, alipay.AppAuthTokenRequest{GrantType: "refresh_token", RefreshToken: "test-refresh"})
+	var typeError *json.UnmarshalTypeError
+	if !errors.As(err, &typeError) || !strings.HasSuffix(typeError.Field, "user_id") {
+		t.Fatalf("expected typed decoding failure, got %v", err)
+	}
+	var bodyError interface{ Body() string }
+	if !errors.As(err, &bodyError) || bodyError.Body() != raw || client.Body() != raw {
+		t.Fatal("typed decoding error did not retain the original body")
+	}
+	if strings.Contains(err.Error(), "secret-fixture") {
+		t.Fatal("error text exposed the response body")
+	}
+	meta, err := client.Do(ctx, alipay.Request{Method: http.MethodGet, Path: "/v3/no-response"}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || meta != nil || client.Body() != "" || bodyError.Body() != raw {
+		t.Fatal("transport failure did not clear the latest body or mutated the earlier response")
+	}
+}
+
+type interruptedBody struct{}
+
+// Read 模拟平台发送一部分正文后断开连接。
+func (interruptedBody) Read(p []byte) (int, error) {
+	return copy(p, `{"partial":`), io.ErrUnexpectedEOF
+}
+
+// TestDoIncompleteResponseBody 核对响应读取中断后仍可取得已收到的正文前缀。
+func TestDoIncompleteResponseBody(t *testing.T) {
+	key := testKey(t)
+	client := requireClient(t, alipay.Config{AppID: "test", PrivateKey: key, AlipayPublicKey: &key.PublicKey,
+		HTTPClient: &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(interruptedBody{})}, nil
+		})},
+	})
+	meta, err := client.Do(context.Background(), alipay.Request{Method: http.MethodGet, Path: "/v3/test"}, nil)
+	var bodyError interface{ Body() string }
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.As(err, &bodyError) {
+		t.Fatalf("expected body read error, got %v", err)
+	}
+	if meta.BodyComplete || meta.Verified || meta.Body() != `{"partial":` || bodyError.Body() != meta.Body() || client.Body() != meta.Body() {
+		t.Fatal("incomplete response prefix was lost or marked complete")
+	}
+}
+
+// TestConcurrentResponseBody 确认并发请求能分别读取自己的完整响应。
+func TestConcurrentResponseBody(t *testing.T) {
+	key := testKey(t)
+	client := requireClient(t, alipay.Config{AppID: "test", PrivateKey: key, AlipayPublicKey: &key.PublicKey,
+		HTTPClient: &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+			raw := fmt.Sprintf(`{"path":%q}`, req.URL.Path)
+			return fakeResponse(http.StatusOK, signedHeaders(key, raw), raw), nil
+		})},
+	})
+	paths := []string{"/v3/first", "/v3/second", "/v3/third", "/v3/fourth"}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			meta, err := client.Do(context.Background(), alipay.Request{Method: http.MethodGet, Path: path}, nil)
+			if err != nil || meta.Body() != fmt.Sprintf(`{"path":%q}`, path) {
+				t.Fatalf("response does not match %s: %v", path, err)
+			}
+			if client.Body() == "" {
+				t.Fatal("completed call should leave a body snapshot")
+			}
+		})
 	}
 }
 

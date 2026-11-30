@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ldongpo/alipay-openapi-go/internal/protocol"
@@ -48,6 +49,7 @@ type Client struct {
 	baseURL          url.URL
 	httpClient       *http.Client
 	maxResponseBytes int64
+	lastResponse     atomic.Pointer[Response]
 }
 
 // New 校验配置并创建客户端。普通公钥模式与证书模式二选一。
@@ -116,6 +118,11 @@ func (c *Client) MaxResponseBytes() int64 {
 	return c.maxResponseBytes
 }
 
+// Body 返回最近完成的 Do 调用读取的响应正文。并发调用时请使用单次调用的 Response.Body。
+func (c *Client) Body() string {
+	return c.lastResponse.Load().Body()
+}
+
 // CallOptions 是可用于通用和类型化调用的单次请求选项。
 type CallOptions struct {
 	AppAuthToken string // 代商户调用时传入其应用授权令牌。
@@ -132,18 +139,31 @@ type Request struct {
 	Options CallOptions
 }
 
-// Response 保留 HTTP 元数据。Verified 表示原始响应体已通过支付宝签名验证。
+// Response 保留单次请求的 HTTP 元数据和响应正文。Verified 表示原始响应体已通过支付宝签名验证。
 type Response struct {
-	StatusCode int
-	Header     http.Header
-	RequestID  string
-	TraceID    string
-	Verified   bool
+	StatusCode   int
+	Header       http.Header
+	RequestID    string
+	TraceID      string
+	Verified     bool
+	BodyComplete bool // 正文已完整读取。为 false 时 Body 至多包含已读取的前缀。
+	rawBody      string
+}
+
+// Body 返回网关响应原文，保留空白、字段顺序和未识别字段。
+func (r *Response) Body() string {
+	if r == nil {
+		return ""
+	}
+	return r.rawBody
 }
 
 // Do 执行请求并在验签后将成功响应解码到 out。传入 nil 可省略解码。
 // HTTP 异常可以通过 errors.As 提取 *APIError，签名异常可以通过 errors.Is 识别。
+// 收到 HTTP 响应后即保留正文，即使后续读取、验签或解码失败。
 func (c *Client) Do(ctx context.Context, call Request, out any) (*Response, error) {
+	var result *Response
+	defer func() { c.lastResponse.Store(result) }()
 	if ctx == nil {
 		return nil, errors.New("alipay: nil context")
 	}
@@ -195,7 +215,7 @@ func (c *Client) Do(ctx context.Context, call Request, out any) (*Response, erro
 	}
 	defer response.Body.Close()
 
-	result := &Response{
+	result = &Response{
 		StatusCode: response.StatusCode,
 		Header:     response.Header.Clone(),
 		RequestID:  response.Header.Get("alipay-request-id"),
@@ -205,14 +225,16 @@ func (c *Client) Do(ctx context.Context, call Request, out any) (*Response, erro
 		result.RequestID = call.Options.RequestID
 	}
 	body, err := protocol.ReadLimited(response.Body, c.maxResponseBytes)
+	result.rawBody = string(body)
+	result.BodyComplete = err == nil
 	if err != nil {
-		return result, fmt.Errorf("alipay: read response: %w", err)
+		return result, &responseError{fmt.Errorf("alipay: read response: %w", err), result}
 	}
 	success := response.StatusCode >= 200 && response.StatusCode < 300
 	signed := hasResponseSignature(response.Header)
 	if signed || (success && (response.StatusCode != http.StatusNoContent || len(body) != 0)) {
 		if err := c.VerifyResponse(response.Header, body); err != nil {
-			return result, err
+			return result, &responseError{err, result}
 		}
 		result.Verified = true
 	}
@@ -221,7 +243,7 @@ func (c *Client) Do(ctx context.Context, call Request, out any) (*Response, erro
 	}
 	if out != nil && len(body) != 0 {
 		if err := json.Unmarshal(body, out); err != nil {
-			return result, fmt.Errorf("alipay: decode response: %w", err)
+			return result, &responseError{fmt.Errorf("alipay: decode response: %w", err), result}
 		}
 	}
 	return result, nil

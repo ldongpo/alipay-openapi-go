@@ -7,14 +7,12 @@ import (
 
 var ErrBodyTooLarge = errors.New("alipay: body exceeds configured limit")
 
-// ReadLimited 读取完整报文，避免将截断数据传入验签逻辑。
+// ReadLimited 在上限内读取报文，读取失败时保留已读取的前缀用于诊断。
+// 调用方须先检查错误，再使用正文验签或解码。
 func ReadLimited(reader io.Reader, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
-	if err != nil {
-		return nil, err
-	}
 	if int64(len(data)) > limit {
-		return nil, ErrBodyTooLarge
+		return data[:limit], ErrBodyTooLarge
 	}
-	return data, nil
+	return data, err
 }

@@ -97,6 +97,12 @@ func (c *Client) Do(ctx context.Context, request Request, out any) (*Response, e
 	return c.core.Do(ctx, request, out)
 }
 
+// Body 返回最近完成的通用或类型化 HTTP 调用读取的响应正文。
+// 同一个客户端并发调用时，使用当前 Response.Body 或从错误链取得该次响应正文。
+func (c *Client) Body() string {
+	return c.core.Body()
+}
+
 // VerifyResponse 校验 V3 响应签名。body 必须是未修改的报文字节。
 func (c *Client) VerifyResponse(header http.Header, body []byte) error {
 	return c.core.VerifyResponse(header, body)
